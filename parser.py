@@ -1,33 +1,49 @@
+import argparse
 import ctypes
 import hashlib
+import json
 import os
 import re
 import sys
+import urllib.error
+import urllib.request
 from email import policy
 from email.parser import BytesParser
 from email.utils import parseaddr
 from pathlib import Path
+from urllib.parse import urlparse
 
 GREEN = "\033[92m"
 RED = "\033[91m"
 YELLOW = "\033[93m"
 CYAN = "\033[96m"
+DIM = "\033[90m"
 BOLD = "\033[1m"
 RESET = "\033[0m"
 
 RISKY_EXTENSIONS = (
-    ".exe",
-    ".scr",
-    ".bat",
-    ".cmd",
-    ".ps1",
-    ".vbs",
-    ".js",
-    ".hta",
-    ".iso",
-    ".img",
-    ".zip",
-    ".html",
+    ".exe", ".scr", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse",
+    ".hta", ".iso", ".img", ".lnk", ".zip", ".rar", ".7z", ".html", ".htm",
+)
+
+DOUBLE_EXT_RE = re.compile(
+    r"\.(pdf|doc|docx|xls|xlsx|ppt|pptx|txt|csv)\.(exe|scr|bat|cmd|ps1|vbs|js|hta|iso|lnk|zip)$",
+    re.I,
+)
+
+NOISE_DOMAINS = (
+    "www.w3.org",
+    "w3.org",
+    "schemas.microsoft.com",
+    "schemas.openxmlformats.org",
+)
+
+ASSET_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".css")
+SHORTENERS = ("bit.ly", "tinyurl.com", "t.co", "cutt.ly", "rebrand.ly", "is.gd", "rb.gy")
+
+URGENCY_RE = re.compile(
+    r"\b(urgent|pilne|verify|zweryfikuj|suspended|zablokowane|wire|przelew|invoice|faktura|mfa|expired|wygasa|login)\b",
+    re.I,
 )
 
 
@@ -36,12 +52,11 @@ def enable_ansi_windows() -> bool:
         return True
     try:
         kernel32 = ctypes.windll.kernel32
-        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        handle = kernel32.GetStdHandle(-11)
         mode = ctypes.c_uint()
         if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
             return False
-        enable_vt_processing = 0x0004
-        return bool(kernel32.SetConsoleMode(handle, mode.value | enable_vt_processing))
+        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
     except Exception:
         return False
 
@@ -70,15 +85,25 @@ def extract_domain(addr: str) -> str:
     return ""
 
 
+def has_non_ascii(text: str) -> bool:
+    return any(ord(ch) > 127 for ch in text)
+
+
 def check_lookalike(domain: str) -> list[str]:
     if not domain:
         return []
     hits = []
+    if has_non_ascii(domain) or "xn--" in domain:
+        hits.append(f"IDN / non-ASCII characters in domain: {domain}")
+
     suspicious_patterns = [
         (r"micr[o0]s[o0]ft", "microsoft"),
         (r"paypa[l1]", "paypal"),
         (r"g[o0]{2}g[l1]e", "google"),
         (r"app[l1]e", "apple"),
+        (r"amaz[o0]n", "amazon"),
+        (r"dhl", "dhl"),
+        (r"inpost", "inpost"),
     ]
     base = domain.split(".")[0]
     for pattern, brand in suspicious_patterns:
@@ -90,10 +115,13 @@ def check_lookalike(domain: str) -> list[str]:
 
 
 def is_private_or_reserved_ip(ip: str) -> bool:
-    parts = [int(p) for p in ip.split(".")]
+    parts = ip.split(".")
     if len(parts) != 4:
         return False
-    a, b, _, _ = parts
+    try:
+        a, b, _, _ = (int(p) for p in parts)
+    except ValueError:
+        return False
     return (
         a == 10
         or (a == 172 and 16 <= b <= 31)
@@ -102,6 +130,37 @@ def is_private_or_reserved_ip(ip: str) -> bool:
         or (a == 169 and b == 254)
         or a == 0
     )
+
+
+def is_noise_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").lower()
+    except Exception:
+        return False
+    if host in NOISE_DOMAINS or path.endswith(ASSET_EXTENSIONS):
+        return True
+    return False
+
+
+def url_risk_level(url: str, lookalike_domains: set[str]) -> str:
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        path_q = f"{parsed.path}?{parsed.query}".lower()
+    except Exception:
+        return "low"
+
+    if any(d and d in host for d in lookalike_domains):
+        return "high"
+    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host):
+        return "high"
+    if host in SHORTENERS:
+        return "medium"
+    if re.search(r"\b(login|signin|verify|auth|mfa|password|reset|wire|invoice)\b", path_q):
+        return "medium"
+    return "low"
 
 
 def colorize_auth(auth_text: str) -> str:
@@ -124,10 +183,25 @@ def colorize_auth(auth_text: str) -> str:
     )
 
 
-def analyze_eml(path: Path) -> None:
-    global USE_COLOR
-    USE_COLOR = enable_ansi_windows() and sys.stdout.isatty()
+def vt_lookup_hash(sha256: str, api_key: str) -> dict:
+    url = f"https://www.virustotal.com/api/v3/files/{sha256}"
+    req = urllib.request.Request(url, headers={"x-apikey": api_key})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+            stats = payload.get("data", {}).get("attributes", {}).get("last_analysis_stats", {})
+            return {
+                "status": "ok",
+                "malicious": int(stats.get("malicious", 0)),
+                "suspicious": int(stats.get("suspicious", 0)),
+            }
+    except urllib.error.HTTPError as e:
+        return {"status": "not_found" if e.code == 404 else f"http_{e.code}"}
+    except Exception:
+        return {"status": "error"}
 
+
+def analyze_eml(path: Path, show_all_urls: bool = False, use_vt: bool = False) -> dict:
     with path.open("rb") as f:
         msg = BytesParser(policy=policy.default).parse(f)
 
@@ -138,6 +212,11 @@ def analyze_eml(path: Path) -> None:
     auth_results = msg.get_all("Authentication-Results", [])
     received_hops = msg.get_all("Received", [])
 
+    auth_text = "\n".join(auth_results) if auth_results else "None"
+    spf_pass = bool(re.search(r"\bspf=pass\b", auth_text, re.I))
+    dkim_pass = bool(re.search(r"\bdkim=pass\b", auth_text, re.I))
+    auth_fail = bool(re.search(r"\b(spf|dkim|dmarc)=(fail|softfail)\b", auth_text, re.I))
+
     from_domain = extract_domain(from_hdr)
     reply_domain = extract_domain(reply_to)
     rp_domain = extract_domain(return_path)
@@ -145,62 +224,33 @@ def analyze_eml(path: Path) -> None:
     from_lookalikes = check_lookalike(from_domain)
     reply_lookalikes = check_lookalike(reply_domain)
 
+    rp_mismatch = bool(rp_domain and from_domain and rp_domain != from_domain)
+    reply_mismatch = bool(reply_domain and from_domain and reply_domain != from_domain)
+    likely_esp = rp_mismatch and not reply_mismatch and spf_pass and dkim_pass
+
     from_ok = bool(from_domain) and not from_lookalikes
-    reply_ok = not reply_domain or (
-        bool(from_domain) and reply_domain == from_domain and not reply_lookalikes
-    )
-    rp_ok = not rp_domain or (bool(from_domain) and rp_domain == from_domain)
-
-    urgency_hit = bool(
-        re.search(
-            r"\b(urgent|verify|suspended|wire|invoice|mfa|expired)\b",
-            subject,
-            re.I,
-        )
-    )
-
-    print(
-        f"{colorize('=== EMAIL TRIAGE REPORT:', CYAN)} "
-        f"{colorize(path.name, BOLD)} "
-        f"{colorize('===\n', CYAN)}"
-    )
-    print(
-        f"{colorize('Subject     ', CYAN)}: "
-        f"{colorize(subject or '-', YELLOW if urgency_hit else '')}"
-    )
-    print(
-        f"{colorize('From        ', CYAN)}: "
-        f"{colorize(from_hdr or '-', GREEN if from_ok else RED)}"
-    )
-    print(
-        f"{colorize('Reply-To    ', CYAN)}: "
-        f"{colorize(reply_to, GREEN if reply_ok else RED) if reply_to else '-'}"
-    )
-    print(
-        f"{colorize('Return-Path ', CYAN)}: "
-        f"{colorize(return_path, GREEN if rp_ok else RED) if return_path else '-'}\n"
-    )
-
-    print(colorize("--- Authentication-Results ---", CYAN))
-    auth_text = "\n".join(auth_results) if auth_results else "None"
-    print(colorize_auth(auth_text), "\n")
-
-    print(colorize(f"--- Received Hops ({len(received_hops)}) ---", CYAN))
-    for i, hop in enumerate(received_hops, start=1):
-        print(f"  {colorize(f'[{i}]', CYAN)} {' '.join(hop.split())}")
-    print()
+    reply_ok = not reply_domain or (not reply_mismatch and not reply_lookalikes)
+    rp_color = GREEN if not rp_mismatch else (YELLOW if likely_esp else RED)
+    urgency_hit = bool(URGENCY_RE.search(subject))
 
     body_parts = []
     attachments = []
     if msg.is_multipart():
         for part in msg.walk():
-            disp = part.get_content_disposition()
-            if disp == "attachment":
+            if part.get_content_disposition() == "attachment":
                 payload = part.get_payload(decode=True) or b""
                 sha256 = hashlib.sha256(payload).hexdigest()
-                attachments.append(
-                    (part.get_filename() or "unnamed", part.get_content_type(), sha256)
-                )
+                fname = part.get_filename() or "unnamed"
+                vt_info = None
+                if use_vt:
+                    api_key = os.getenv("VT_API_KEY", "").strip()
+                    vt_info = vt_lookup_hash(sha256, api_key) if api_key else {"status": "missing_api_key"}
+                attachments.append({
+                    "filename": fname,
+                    "content_type": part.get_content_type(),
+                    "sha256": sha256,
+                    "vt": vt_info,
+                })
             elif part.get_content_type() in ("text/plain", "text/html"):
                 try:
                     body_parts.append(part.get_content())
@@ -210,7 +260,7 @@ def analyze_eml(path: Path) -> None:
         body_parts.append(msg.get_content())
 
     full_text = "\n".join(str(p) for p in body_parts)
-    urls = sorted(set(re.findall(r"https?://[^\s\"'<>)]+", full_text)))
+    raw_urls = sorted(set(re.findall(r"https?://[^\s\"'<>)]+", full_text)))
     ips = sorted(
         set(
             re.findall(
@@ -220,76 +270,156 @@ def analyze_eml(path: Path) -> None:
         )
     )
 
-    flags = []
-    if not from_hdr and not received_hops:
-        flags.append("Malformed or missing email headers (verify CRLF separation)")
-    if reply_domain and from_domain and reply_domain != from_domain:
-        flags.append(f"Mismatch From ({from_domain}) vs Reply-To ({reply_domain})")
-    if rp_domain and from_domain and rp_domain != from_domain:
-        flags.append(f"Mismatch From ({from_domain}) vs Return-Path ({rp_domain})")
-    if re.search(r"\b(spf|dkim|dmarc)=(fail|softfail)\b", auth_text, re.I):
-        flags.append("Authentication failure detected (SPF/DKIM/DMARC)")
-
     lookalike_domains = set()
+    flags: list[tuple[str, str, int]] = []
+
+    if not from_hdr and not received_hops:
+        flags.append(("high", "Malformed or missing email headers (verify CRLF separation)", 3))
+    if reply_mismatch:
+        flags.append(("high", f"Mismatch From ({from_domain}) vs Reply-To ({reply_domain})", 3))
+    if rp_mismatch:
+        if likely_esp:
+            flags.append(("info", f"Return-Path ({rp_domain}) differs from From ({from_domain}) — likely ESP/newsletter", 1))
+        else:
+            flags.append(("high", f"Mismatch From ({from_domain}) vs Return-Path ({rp_domain})", 2))
+    if auth_fail:
+        flags.append(("high", "Authentication failure detected (SPF/DKIM/DMARC)", 3))
+    if urgency_hit and (reply_mismatch or auth_fail or from_lookalikes):
+        flags.append(("medium", "Urgency/action keywords combined with sender or auth anomalies", 2))
+
     for domain, hits in ((from_domain, from_lookalikes), (reply_domain, reply_lookalikes)):
         if hits:
             lookalike_domains.add(domain)
-            flags.extend(hits)
+            for h in hits:
+                flags.append(("high", h, 3))
 
-    is_suspicious = bool(flags)
-    att_count = len(attachments)
-    has_risky_att = any(
-        fname.lower().endswith(RISKY_EXTENSIONS) for fname, _, _ in attachments
-    )
+    for att in attachments:
+        fname = att["filename"]
+        low = fname.lower()
+        if DOUBLE_EXT_RE.search(low):
+            flags.append(("high", f"Double extension detected on attachment: {fname}", 4))
+        elif low.endswith(RISKY_EXTENSIONS):
+            flags.append(("high", f"Risky attachment extension detected: {fname}", 3))
+        vt = att.get("vt") or {}
+        if vt.get("status") == "ok" and (vt.get("malicious", 0) > 0 or vt.get("suspicious", 0) > 0):
+            flags.append(("high", f"VirusTotal hit on {fname}: {vt['malicious']} mal / {vt['suspicious']} susp", 5))
+
+    seen_msgs = set()
+    dedup_flags = []
+    for sev, text, pts in flags:
+        if text not in seen_msgs:
+            seen_msgs.add(text)
+            dedup_flags.append((sev, text, pts))
+    flags = dedup_flags
+    score = sum(pts for _, _, pts in flags)
+
+    noise_urls = [u for u in raw_urls if is_noise_url(u)]
+    clean_urls = [u for u in raw_urls if not is_noise_url(u)]
+    max_urls = len(clean_urls) if show_all_urls else 15
+
+    print(f"{colorize('=== EMAIL TRIAGE REPORT:', CYAN)} {colorize(path.name, BOLD)} {colorize('===\n', CYAN)}")
+    print(f"{colorize('Subject     ', CYAN)}: {colorize(subject or '-', YELLOW if urgency_hit else '')}")
+    print(f"{colorize('From        ', CYAN)}: {colorize(from_hdr or '-', GREEN if from_ok else RED)}")
+    print(f"{colorize('Reply-To    ', CYAN)}: {colorize(reply_to, GREEN if reply_ok else RED) if reply_to else '-'}")
+    print(f"{colorize('Return-Path ', CYAN)}: {colorize(return_path, rp_color) if return_path else '-'}\n")
+
+    print(colorize("--- Authentication-Results ---", CYAN))
+    print(colorize_auth(auth_text), "\n")
+
+    print(colorize(f"--- Received Hops ({len(received_hops)}) ---", CYAN))
+    for i, hop in enumerate(received_hops, start=1):
+        print(f"  {colorize(f'[{i}]', CYAN)} {' '.join(hop.split())}")
+    print()
 
     print(colorize("--- Defanged IOCs ---", CYAN))
-    print(f"{colorize('URLs:', CYAN)}")
-    if urls:
-        for u in urls:
-            u_def = defang(u)
-            u_bad = any(d and d in u.lower() for d in lookalike_domains) or is_suspicious
-            print(f"  - {colorize(u_def, RED if u_bad else GREEN)}")
+    print(f"{colorize('URLs:', CYAN)} ({len(clean_urls)} relevant, {len(noise_urls)} noise/assets hidden)")
+    if clean_urls:
+        for u in clean_urls[:max_urls]:
+            level = url_risk_level(u, lookalike_domains)
+            c = RED if level == "high" else (YELLOW if level == "medium" else DIM)
+            print(f"  - {colorize(defang(u), c)}")
+        if len(clean_urls) > max_urls:
+            print(colorize(f"  ... and {len(clean_urls) - max_urls} more URLs (use --all-urls)", DIM))
     else:
         print("  -")
 
     print(f"{colorize('IPs:', CYAN)}")
     if ips:
         for ip in ips:
-            ip_def = defang(ip)
-            ip_bad = is_suspicious or is_private_or_reserved_ip(ip)
-            print(f"  - {colorize(ip_def, RED if ip_bad else GREEN)}")
+            ip_bad = is_private_or_reserved_ip(ip) or auth_fail
+            c = RED if ip_bad else (YELLOW if score >= 2 else GREEN)
+            print(f"  - {colorize(defang(ip), c)}")
     else:
         print("  -")
     print()
 
-    att_header_color = (
-        RED
-        if has_risky_att or (is_suspicious and att_count > 0)
-        else (YELLOW if att_count > 0 else GREEN)
-    )
-    print(colorize(f"--- Attachments ({att_count}) ---", CYAN))
+    print(colorize(f"--- Attachments ({len(attachments)}) ---", CYAN))
     if attachments:
-        for fname, ctype, sha256 in attachments:
-            fname_color = RED if fname.lower().endswith(RISKY_EXTENSIONS) else YELLOW
+        for att in attachments:
+            fname = att["filename"]
+            low = fname.lower()
+            fname_color = RED if (low.endswith(RISKY_EXTENSIONS) or DOUBLE_EXT_RE.search(low)) else YELLOW
+            vt_suffix = ""
+            if att.get("vt"):
+                vt = att["vt"]
+                if vt["status"] == "ok":
+                    vt_suffix = f" | VT: {vt['malicious']} mal / {vt['suspicious']} susp"
+                else:
+                    vt_suffix = f" | VT: {vt['status']}"
             print(
-                f"  - {colorize(fname, fname_color)} ({ctype}) "
-                f"| {colorize('SHA-256:', CYAN)} {sha256}"
+                f"  - {colorize(fname, fname_color)} ({att['content_type']}) "
+                f"| {colorize('SHA-256:', CYAN)} {att['sha256']}{vt_suffix}"
             )
     else:
-        print(colorize("  - 0 attachments", att_header_color))
+        print(colorize("  - 0 attachments", GREEN))
     print()
 
-    print(colorize("--- Verdict ---", CYAN))
-    if flags:
-        print(colorize("SUSPICIOUS", RED))
-        for flag in flags:
-            print(f"  {colorize('!', RED)} {flag}")
+    if score >= 5:
+        verdict, v_color = "HIGH RISK / SUSPICIOUS", RED
+    elif score >= 2:
+        verdict, v_color = "MEDIUM / REVIEW", YELLOW
+    elif score == 1:
+        verdict, v_color = "LOW / LIKELY LEGITIMATE", GREEN
     else:
-        print(colorize("NO OBVIOUS HEADER RED FLAGS (manual review recommended)", GREEN))
+        verdict, v_color = "CLEAN / NO OBVIOUS RED FLAGS", GREEN
+
+    print(colorize("--- Verdict ---", CYAN))
+    print(colorize(f"{verdict} (score: {score})", v_color))
+    for sev, text, _ in flags:
+        marker = "!" if sev == "high" else ("*" if sev == "medium" else "i")
+        m_color = RED if sev == "high" else YELLOW
+        print(f"  {colorize(marker, m_color)} {text}")
+
+    return {
+        "file": path.name,
+        "subject": subject,
+        "from": from_hdr,
+        "reply_to": reply_to,
+        "return_path": return_path,
+        "score": score,
+        "verdict": verdict,
+        "flags": [{"severity": s, "message": m} for s, m, _ in flags],
+        "urls_defanged": [defang(u) for u in clean_urls],
+        "ips_defanged": [defang(ip) for ip in ips],
+        "attachments": attachments,
+    }
+
+
+def main() -> None:
+    global USE_COLOR
+    parser = argparse.ArgumentParser(description="SOC L1 email header & artifact triage CLI (v3.1 Pro)")
+    parser.add_argument("eml_path", type=Path, help="Path to .eml file")
+    parser.add_argument("--all-urls", action="store_true", help="Show all extracted URLs without limit")
+    parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
+    parser.add_argument("--vt", action="store_true", help="Query VirusTotal API v3 by SHA-256 (requires VT_API_KEY)")
+    parser.add_argument("--json", type=Path, metavar="OUT.json", help="Export triage report as JSON")
+    args = parser.parse_args()
+
+    USE_COLOR = (not args.no_color) and enable_ansi_windows() and sys.stdout.isatty()
+    report = analyze_eml(args.eml_path, show_all_urls=args.all_urls, use_vt=args.vt)
+    if args.json:
+        args.json.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        print("Usage: python parser.py <path-to-email.eml>")
-        sys.exit(1)
-    analyze_eml(Path(sys.argv[1]))
+    main()
