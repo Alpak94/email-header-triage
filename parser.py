@@ -11,7 +11,24 @@ from pathlib import Path
 GREEN = "\033[92m"
 RED = "\033[91m"
 YELLOW = "\033[93m"
+CYAN = "\033[96m"
+BOLD = "\033[1m"
 RESET = "\033[0m"
+
+RISKY_EXTENSIONS = (
+    ".exe",
+    ".scr",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".vbs",
+    ".js",
+    ".hta",
+    ".iso",
+    ".img",
+    ".zip",
+    ".html",
+)
 
 
 def enable_ansi_windows() -> bool:
@@ -23,13 +40,10 @@ def enable_ansi_windows() -> bool:
         mode = ctypes.c_uint()
         if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
             return False
-        ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
-        new_mode = mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING
-        if kernel32.SetConsoleMode(handle, new_mode):
-            return True
+        enable_vt_processing = 0x0004
+        return bool(kernel32.SetConsoleMode(handle, mode.value | enable_vt_processing))
     except Exception:
-        pass
-    return False
+        return False
 
 
 USE_COLOR = False
@@ -95,7 +109,6 @@ def colorize_auth(auth_text: str) -> str:
         return colorize(auth_text, YELLOW)
 
     def repl(match: re.Match) -> str:
-        proto = match.group(1)
         status = match.group(2).lower()
         if status == "pass":
             return colorize(match.group(0), GREEN)
@@ -103,7 +116,12 @@ def colorize_auth(auth_text: str) -> str:
             return colorize(match.group(0), RED)
         return colorize(match.group(0), YELLOW)
 
-    return re.sub(r"\b(spf|dkim|dmarc)=(pass|fail|softfail|none|neutral|temperror|permerror)\b", repl, auth_text, flags=re.I)
+    return re.sub(
+        r"\b(spf|dkim|dmarc)=(pass|fail|softfail|none|neutral|temperror|permerror)\b",
+        repl,
+        auth_text,
+        flags=re.I,
+    )
 
 
 def analyze_eml(path: Path) -> None:
@@ -124,28 +142,52 @@ def analyze_eml(path: Path) -> None:
     reply_domain = extract_domain(reply_to)
     rp_domain = extract_domain(return_path)
 
-    reply_ok = not reply_domain or (from_domain and reply_domain == from_domain)
-    rp_ok = not rp_domain or (from_domain and rp_domain == from_domain)
+    from_lookalikes = check_lookalike(from_domain)
+    reply_lookalikes = check_lookalike(reply_domain)
 
-    print(f"=== EMAIL TRIAGE REPORT: {path.name} ===\n")
-    print(f"Subject     : {subject}")
-    print(f"From        : {colorize(from_hdr, GREEN) if from_domain else colorize(from_hdr or '-', RED)}")
+    from_ok = bool(from_domain) and not from_lookalikes
+    reply_ok = not reply_domain or (
+        bool(from_domain) and reply_domain == from_domain and not reply_lookalikes
+    )
+    rp_ok = not rp_domain or (bool(from_domain) and rp_domain == from_domain)
+
+    urgency_hit = bool(
+        re.search(
+            r"\b(urgent|verify|suspended|wire|invoice|mfa|expired)\b",
+            subject,
+            re.I,
+        )
+    )
+
     print(
-        f"Reply-To    : "
+        f"{colorize('=== EMAIL TRIAGE REPORT:', CYAN)} "
+        f"{colorize(path.name, BOLD)} "
+        f"{colorize('===\n', CYAN)}"
+    )
+    print(
+        f"{colorize('Subject     ', CYAN)}: "
+        f"{colorize(subject or '-', YELLOW if urgency_hit else '')}"
+    )
+    print(
+        f"{colorize('From        ', CYAN)}: "
+        f"{colorize(from_hdr or '-', GREEN if from_ok else RED)}"
+    )
+    print(
+        f"{colorize('Reply-To    ', CYAN)}: "
         f"{colorize(reply_to, GREEN if reply_ok else RED) if reply_to else '-'}"
     )
     print(
-        f"Return-Path : "
+        f"{colorize('Return-Path ', CYAN)}: "
         f"{colorize(return_path, GREEN if rp_ok else RED) if return_path else '-'}\n"
     )
 
-    print("--- Authentication-Results ---")
+    print(colorize("--- Authentication-Results ---", CYAN))
     auth_text = "\n".join(auth_results) if auth_results else "None"
     print(colorize_auth(auth_text), "\n")
 
-    print(f"--- Received Hops ({len(received_hops)}) ---")
+    print(colorize(f"--- Received Hops ({len(received_hops)}) ---", CYAN))
     for i, hop in enumerate(received_hops, start=1):
-        print(f"  [{i}] {' '.join(hop.split())}")
+        print(f"  {colorize(f'[{i}]', CYAN)} {' '.join(hop.split())}")
     print()
 
     body_parts = []
@@ -189,16 +231,19 @@ def analyze_eml(path: Path) -> None:
         flags.append("Authentication failure detected (SPF/DKIM/DMARC)")
 
     lookalike_domains = set()
-    for domain in {from_domain, reply_domain}:
-        hits = check_lookalike(domain)
+    for domain, hits in ((from_domain, from_lookalikes), (reply_domain, reply_lookalikes)):
         if hits:
             lookalike_domains.add(domain)
             flags.extend(hits)
 
     is_suspicious = bool(flags)
+    att_count = len(attachments)
+    has_risky_att = any(
+        fname.lower().endswith(RISKY_EXTENSIONS) for fname, _, _ in attachments
+    )
 
-    print("--- Defanged IOCs ---")
-    print("URLs:")
+    print(colorize("--- Defanged IOCs ---", CYAN))
+    print(f"{colorize('URLs:', CYAN)}")
     if urls:
         for u in urls:
             u_def = defang(u)
@@ -206,7 +251,8 @@ def analyze_eml(path: Path) -> None:
             print(f"  - {colorize(u_def, RED if u_bad else GREEN)}")
     else:
         print("  -")
-    print("IPs:")
+
+    print(f"{colorize('IPs:', CYAN)}")
     if ips:
         for ip in ips:
             ip_def = defang(ip)
@@ -216,15 +262,24 @@ def analyze_eml(path: Path) -> None:
         print("  -")
     print()
 
-    print("--- Attachments ---")
+    att_header_color = (
+        RED
+        if has_risky_att or (is_suspicious and att_count > 0)
+        else (YELLOW if att_count > 0 else GREEN)
+    )
+    print(colorize(f"--- Attachments ({att_count}) ---", CYAN))
     if attachments:
         for fname, ctype, sha256 in attachments:
-            print(f"  - {fname} ({ctype}) | SHA-256: {sha256}")
+            fname_color = RED if fname.lower().endswith(RISKY_EXTENSIONS) else YELLOW
+            print(
+                f"  - {colorize(fname, fname_color)} ({ctype}) "
+                f"| {colorize('SHA-256:', CYAN)} {sha256}"
+            )
     else:
-        print("  -")
+        print(colorize("  - 0 attachments", att_header_color))
     print()
 
-    print("--- Verdict ---")
+    print(colorize("--- Verdict ---", CYAN))
     if flags:
         print(colorize("SUSPICIOUS", RED))
         for flag in flags:
