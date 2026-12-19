@@ -109,7 +109,7 @@ def check_lookalike(domain: str) -> list[str]:
     for pattern, brand in suspicious_patterns:
         if re.search(pattern, base, re.I) and brand not in base.lower():
             hits.append(f"Possible lookalike domain for '{brand}': {domain}")
-    if re.search(r"[a-z]+[0135]+[a-z]+", base, re.I):
+    if re.search(r"[a-z]+[0135]+[a-z]*", base, re.I):
         hits.append(f"Digit substitution in domain label: {domain}")
     return hits
 
@@ -139,9 +139,7 @@ def is_noise_url(url: str) -> bool:
         path = (parsed.path or "").lower()
     except Exception:
         return False
-    if host in NOISE_DOMAINS or path.endswith(ASSET_EXTENSIONS):
-        return True
-    return False
+    return host in NOISE_DOMAINS or path.endswith(ASSET_EXTENSIONS)
 
 
 def url_risk_level(url: str, lookalike_domains: set[str]) -> str:
@@ -230,7 +228,7 @@ def analyze_eml(path: Path, show_all_urls: bool = False, use_vt: bool = False) -
 
     from_ok = bool(from_domain) and not from_lookalikes
     reply_ok = not reply_domain or (not reply_mismatch and not reply_lookalikes)
-    rp_color = GREEN if not rp_mismatch else (YELLOW if likely_esp else RED)
+    rp_color = GREEN if (not rp_mismatch or likely_esp) else RED
     urgency_hit = bool(URGENCY_RE.search(subject))
 
     body_parts = []
@@ -279,7 +277,8 @@ def analyze_eml(path: Path, show_all_urls: bool = False, use_vt: bool = False) -
         flags.append(("high", f"Mismatch From ({from_domain}) vs Reply-To ({reply_domain})", 3))
     if rp_mismatch:
         if likely_esp:
-            flags.append(("info", f"Return-Path ({rp_domain}) differs from From ({from_domain}) — likely ESP/newsletter", 1))
+            # Zwykłe newslettery / ESP z poprawnym SPF+DKIM -> 0 pkt (zielono)
+            flags.append(("info", f"Return-Path ({rp_domain}) differs from From ({from_domain}) — likely ESP/newsletter", 0))
         else:
             flags.append(("high", f"Mismatch From ({from_domain}) vs Return-Path ({rp_domain})", 2))
     if auth_fail:
@@ -318,7 +317,7 @@ def analyze_eml(path: Path, show_all_urls: bool = False, use_vt: bool = False) -
     max_urls = len(clean_urls) if show_all_urls else 15
 
     print(f"{colorize('=== EMAIL TRIAGE REPORT:', CYAN)} {colorize(path.name, BOLD)} {colorize('===\n', CYAN)}")
-    print(f"{colorize('Subject     ', CYAN)}: {colorize(subject or '-', YELLOW if urgency_hit else '')}")
+    print(f"{colorize('Subject     ', CYAN)}: {colorize(subject or '-', YELLOW if (urgency_hit and score > 0) else GREEN)}")
     print(f"{colorize('From        ', CYAN)}: {colorize(from_hdr or '-', GREEN if from_ok else RED)}")
     print(f"{colorize('Reply-To    ', CYAN)}: {colorize(reply_to, GREEN if reply_ok else RED) if reply_to else '-'}")
     print(f"{colorize('Return-Path ', CYAN)}: {colorize(return_path, rp_color) if return_path else '-'}\n")
@@ -336,7 +335,7 @@ def analyze_eml(path: Path, show_all_urls: bool = False, use_vt: bool = False) -
     if clean_urls:
         for u in clean_urls[:max_urls]:
             level = url_risk_level(u, lookalike_domains)
-            c = RED if level == "high" else (YELLOW if level == "medium" else DIM)
+            c = RED if level == "high" else (YELLOW if level == "medium" else GREEN)
             print(f"  - {colorize(defang(u), c)}")
         if len(clean_urls) > max_urls:
             print(colorize(f"  ... and {len(clean_urls) - max_urls} more URLs (use --all-urls)", DIM))
@@ -358,7 +357,7 @@ def analyze_eml(path: Path, show_all_urls: bool = False, use_vt: bool = False) -
         for att in attachments:
             fname = att["filename"]
             low = fname.lower()
-            fname_color = RED if (low.endswith(RISKY_EXTENSIONS) or DOUBLE_EXT_RE.search(low)) else YELLOW
+            fname_color = RED if (low.endswith(RISKY_EXTENSIONS) or DOUBLE_EXT_RE.search(low)) else GREEN
             vt_suffix = ""
             if att.get("vt"):
                 vt = att["vt"]
@@ -386,8 +385,12 @@ def analyze_eml(path: Path, show_all_urls: bool = False, use_vt: bool = False) -
     print(colorize("--- Verdict ---", CYAN))
     print(colorize(f"{verdict} (score: {score})", v_color))
     for sev, text, _ in flags:
-        marker = "!" if sev == "high" else ("*" if sev == "medium" else "i")
-        m_color = RED if sev == "high" else YELLOW
+        if sev == "high":
+            marker, m_color = "!", RED
+        elif sev == "medium":
+            marker, m_color = "*", YELLOW
+        else:
+            marker, m_color = "i", GREEN
         print(f"  {colorize(marker, m_color)} {text}")
 
     return {
