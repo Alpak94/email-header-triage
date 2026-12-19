@@ -16,8 +16,8 @@ from urllib.parse import urlparse
 GREEN = "\033[92m"
 RED = "\033[91m"
 YELLOW = "\033[93m"
-CYAN = "\033[97m"      # czytelna biel na ciemnym tle (zamiast turkusu)
-DIM = "\033[37m"       # lekko przygaszona biel
+CYAN = "\033[97m"
+DIM = "\033[37m"
 BOLD = "\033[1m"
 RESET = "\033[0m"
 
@@ -269,54 +269,79 @@ def analyze_eml(path: Path, show_all_urls: bool = False, use_vt: bool = False) -
     )
 
     lookalike_domains = set()
-    flags: list[tuple[str, str, int]] = []
+    flags: list[tuple[str, str]] = []
+    level = 1  # 1 = clean, 2 = suspicious, 3 = high risk
+
+    def set_level(target: int) -> None:
+        nonlocal level
+        if target > level:
+            level = target
 
     if not from_hdr and not received_hops:
-        flags.append(("high", "Malformed or missing email headers (verify CRLF separation)", 3))
+        flags.append(("medium", "Malformed or missing email headers (verify CRLF separation)"))
+        set_level(2)
     if reply_mismatch:
-        flags.append(("high", f"Mismatch From ({from_domain}) vs Reply-To ({reply_domain})", 3))
+        flags.append(("high", f"Mismatch From ({from_domain}) vs Reply-To ({reply_domain})"))
+        set_level(3)
     if rp_mismatch:
         if likely_esp:
-            flags.append(("info", f"Return-Path ({rp_domain}) differs from From ({from_domain}) — likely ESP/newsletter", 0))
+            flags.append(("info", f"Return-Path ({rp_domain}) differs from From ({from_domain}) — likely ESP/newsletter"))
         else:
-            flags.append(("high", f"Mismatch From ({from_domain}) vs Return-Path ({rp_domain})", 2))
+            flags.append(("high", f"Mismatch From ({from_domain}) vs Return-Path ({rp_domain})"))
+            set_level(3)
     if auth_fail:
-        flags.append(("high", "Authentication failure detected (SPF/DKIM/DMARC)", 3))
-    if urgency_hit and (reply_mismatch or auth_fail or from_lookalikes):
-        flags.append(("medium", "Urgency/action keywords combined with sender or auth anomalies", 2))
+        flags.append(("high", "Authentication failure detected (SPF/DKIM/DMARC)"))
+        set_level(3)
+    if urgency_hit:
+        flags.append(("medium", "Urgency/action keywords in subject"))
+        set_level(2)
 
     for domain, hits in ((from_domain, from_lookalikes), (reply_domain, reply_lookalikes)):
         if hits:
             lookalike_domains.add(domain)
             for h in hits:
-                flags.append(("high", h, 3))
+                flags.append(("high", h))
+                set_level(3)
+
+    for u in raw_urls:
+        if is_noise_url(u):
+            continue
+        r = url_risk_level(u, lookalike_domains)
+        if r == "high":
+            flags.append(("high", f"High-risk URL detected: {defang(u)}"))
+            set_level(3)
+        elif r == "medium":
+            flags.append(("medium", f"Suspicious/shortened URL detected: {defang(u)}"))
+            set_level(2)
 
     for att in attachments:
         fname = att["filename"]
         low = fname.lower()
         if DOUBLE_EXT_RE.search(low):
-            flags.append(("high", f"Double extension detected on attachment: {fname}", 4))
+            flags.append(("high", f"Double extension detected on attachment: {fname}"))
+            set_level(3)
         elif low.endswith(RISKY_EXTENSIONS):
-            flags.append(("high", f"Risky attachment extension detected: {fname}", 3))
+            flags.append(("high", f"Risky attachment extension detected: {fname}"))
+            set_level(3)
         vt = att.get("vt") or {}
         if vt.get("status") == "ok" and (vt.get("malicious", 0) > 0 or vt.get("suspicious", 0) > 0):
-            flags.append(("high", f"VirusTotal hit on {fname}: {vt['malicious']} mal / {vt['suspicious']} susp", 5))
+            flags.append(("high", f"VirusTotal hit on {fname}: {vt['malicious']} mal / {vt['suspicious']} susp"))
+            set_level(3)
 
     seen_msgs = set()
     dedup_flags = []
-    for sev, text, pts in flags:
+    for sev, text in flags:
         if text not in seen_msgs:
             seen_msgs.add(text)
-            dedup_flags.append((sev, text, pts))
+            dedup_flags.append((sev, text))
     flags = dedup_flags
-    score = sum(pts for _, _, pts in flags)
 
     noise_urls = [u for u in raw_urls if is_noise_url(u)]
     clean_urls = [u for u in raw_urls if not is_noise_url(u)]
     max_urls = len(clean_urls) if show_all_urls else 15
 
     print(f"{colorize('=== EMAIL TRIAGE REPORT:', CYAN)} {colorize(path.name, BOLD)} {colorize('===\n', CYAN)}")
-    print(f"{colorize('Subject     ', CYAN)}: {colorize(subject or '-', YELLOW if (urgency_hit and score > 0) else GREEN)}")
+    print(f"{colorize('Subject     ', CYAN)}: {colorize(subject or '-', YELLOW if (urgency_hit and level >= 2) else GREEN)}")
     print(f"{colorize('From        ', CYAN)}: {colorize(from_hdr or '-', GREEN if from_ok else RED)}")
     print(f"{colorize('Reply-To    ', CYAN)}: {colorize(reply_to, GREEN if reply_ok else RED) if reply_to else '-'}")
     print(f"{colorize('Return-Path ', CYAN)}: {colorize(return_path, rp_color) if return_path else '-'}\n")
@@ -333,8 +358,8 @@ def analyze_eml(path: Path, show_all_urls: bool = False, use_vt: bool = False) -
     print(f"{colorize('URLs:', CYAN)} ({len(clean_urls)} relevant, {len(noise_urls)} noise/assets hidden)")
     if clean_urls:
         for u in clean_urls[:max_urls]:
-            level = url_risk_level(u, lookalike_domains)
-            c = RED if level == "high" else (YELLOW if level == "medium" else GREEN)
+            r = url_risk_level(u, lookalike_domains)
+            c = RED if r == "high" else (YELLOW if r == "medium" else GREEN)
             print(f"  - {colorize(defang(u), c)}")
         if len(clean_urls) > max_urls:
             print(colorize(f"  ... and {len(clean_urls) - max_urls} more URLs (use --all-urls)", DIM))
@@ -345,7 +370,7 @@ def analyze_eml(path: Path, show_all_urls: bool = False, use_vt: bool = False) -
     if ips:
         for ip in ips:
             ip_bad = is_private_or_reserved_ip(ip) or auth_fail
-            c = RED if ip_bad else (YELLOW if score >= 2 else GREEN)
+            c = RED if ip_bad else (YELLOW if level >= 2 else GREEN)
             print(f"  - {colorize(defang(ip), c)}")
     else:
         print("  -")
@@ -372,18 +397,16 @@ def analyze_eml(path: Path, show_all_urls: bool = False, use_vt: bool = False) -
         print(colorize("  - 0 attachments", GREEN))
     print()
 
-    if score >= 5:
-        verdict, v_color = "HIGH RISK / SUSPICIOUS", RED
-    elif score >= 2:
-        verdict, v_color = "MEDIUM / REVIEW", YELLOW
-    elif score == 1:
-        verdict, v_color = "LOW / LIKELY LEGITIMATE", GREEN
+    if level == 3:
+        verdict, v_color = "3 - HIGH RISK", RED
+    elif level == 2:
+        verdict, v_color = "2 - SUSPICIOUS", YELLOW
     else:
-        verdict, v_color = "CLEAN / NO OBVIOUS RED FLAGS", GREEN
+        verdict, v_color = "1 - CLEAN", GREEN
 
     print(colorize("--- Verdict ---", CYAN))
-    print(colorize(f"{verdict} (score: {score})", v_color))
-    for sev, text, _ in flags:
+    print(colorize(verdict, v_color))
+    for sev, text in flags:
         if sev == "high":
             marker, m_color = "!", RED
         elif sev == "medium":
@@ -398,9 +421,9 @@ def analyze_eml(path: Path, show_all_urls: bool = False, use_vt: bool = False) -
         "from": from_hdr,
         "reply_to": reply_to,
         "return_path": return_path,
-        "score": score,
+        "risk_level": level,
         "verdict": verdict,
-        "flags": [{"severity": s, "message": m} for s, m, _ in flags],
+        "flags": [{"severity": s, "message": m} for s, m in flags],
         "urls_defanged": [defang(u) for u in clean_urls],
         "ips_defanged": [defang(ip) for ip in ips],
         "attachments": attachments,
@@ -409,7 +432,7 @@ def analyze_eml(path: Path, show_all_urls: bool = False, use_vt: bool = False) -
 
 def main() -> None:
     global USE_COLOR
-    parser = argparse.ArgumentParser(description="SOC L1 email header & artifact triage CLI (v3.1 Pro)")
+    parser = argparse.ArgumentParser(description="SOC L1 email header & artifact triage CLI (simple 1/2/3 scale)")
     parser.add_argument("eml_path", type=Path, help="Path to .eml file")
     parser.add_argument("--all-urls", action="store_true", help="Show all extracted URLs without limit")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
