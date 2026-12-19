@@ -16,8 +16,8 @@ from urllib.parse import urlparse
 GREEN = "\033[92m"
 RED = "\033[91m"
 YELLOW = "\033[93m"
-CYAN = "\033[96m"
-DIM = "\033[90m"
+CYAN = "\033[97m"      # czytelna biel na ciemnym tle (zamiast turkusu)
+DIM = "\033[37m"       # lekko przygaszona biel
 BOLD = "\033[1m"
 RESET = "\033[0m"
 
@@ -277,7 +277,6 @@ def analyze_eml(path: Path, show_all_urls: bool = False, use_vt: bool = False) -
         flags.append(("high", f"Mismatch From ({from_domain}) vs Reply-To ({reply_domain})", 3))
     if rp_mismatch:
         if likely_esp:
-            # Zwykłe newslettery / ESP z poprawnym SPF+DKIM -> 0 pkt (zielono)
             flags.append(("info", f"Return-Path ({rp_domain}) differs from From ({from_domain}) — likely ESP/newsletter", 0))
         else:
             flags.append(("high", f"Mismatch From ({from_domain}) vs Return-Path ({rp_domain})", 2))
